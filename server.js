@@ -1,8 +1,12 @@
+
 const http = require("http");
 const crypto = require("crypto");
 const WebSocket = require("ws");
 
 const PORT = process.env.PORT || 3000;
+const ROOM_RECONNECT_GRACE_MS = 120000;
+const HEARTBEAT_INTERVAL_MS = 25000;
+
 const rooms = new Map();
 const clients = new Map();
 
@@ -16,7 +20,10 @@ const server = http.createServer((req, res) => {
   }));
 });
 
-const wss = new WebSocket.Server({ server });
+const wss = new WebSocket.Server({
+  server,
+  maxPayload: 4096
+});
 
 function send(ws, data) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -32,13 +39,27 @@ function broadcast(room, data, except = null) {
 
 function roomList() {
   return [...rooms.values()]
-    .filter(r => r.type === "public")
-    .map(r => ({
-      id: r.id,
-      name: r.name,
-      players: r.players.size,
-      maxPlayers: r.maxPlayers
+    .filter(room => room.type === "public" && room.players.size > 0)
+    .map(room => ({
+      id: room.id,
+      name: room.name,
+      players: room.players.size,
+      maxPlayers: room.maxPlayers
     }));
+}
+
+function scheduleRoomCleanup(room) {
+  if (room.cleanupTimer) clearTimeout(room.cleanupTimer);
+
+  room.cleanupTimer = setTimeout(() => {
+    if (room.players.size === 0) {
+      rooms.delete(room.id);
+    }
+  }, ROOM_RECONNECT_GRACE_MS);
+
+  if (room.cleanupTimer.unref) {
+    room.cleanupTimer.unref();
+  }
 }
 
 function leaveRoom(ws) {
@@ -46,6 +67,7 @@ function leaveRoom(ws) {
   if (!player || !player.room) return;
 
   const room = rooms.get(player.room);
+
   if (room) {
     room.players.delete(player.id);
 
@@ -55,7 +77,7 @@ function leaveRoom(ws) {
     });
 
     if (room.players.size === 0) {
-      rooms.delete(room.id);
+      scheduleRoomCleanup(room);
     }
   }
 
@@ -64,12 +86,18 @@ function leaveRoom(ws) {
 
 function joinRoom(ws, room) {
   const player = clients.get(ws);
+  if (!player || !room) return;
 
   if (room.players.size >= room.maxPlayers) {
     return send(ws, {
       type: "error",
       message: "Room is full"
     });
+  }
+
+  if (room.cleanupTimer) {
+    clearTimeout(room.cleanupTimer);
+    room.cleanupTimer = null;
   }
 
   player.room = room.id;
@@ -98,10 +126,15 @@ wss.on("connection", ws => {
     id: crypto.randomUUID(),
     name: "Driver",
     room: null,
-    ws
+    ws,
+    isAlive: true
   };
 
   clients.set(ws, player);
+
+  ws.on("pong", () => {
+    player.isAlive = true;
+  });
 
   send(ws, {
     type: "connected",
@@ -109,17 +142,19 @@ wss.on("connection", ws => {
   });
 
   ws.on("message", raw => {
-    if (raw.length > 4096) return;
-
     let msg;
+
     try {
       msg = JSON.parse(raw.toString());
     } catch {
-      return send(ws, { type: "error", message: "Invalid JSON" });
+      return send(ws, {
+        type: "error",
+        message: "Invalid JSON"
+      });
     }
 
     const p = clients.get(ws);
-    if (!p) return;
+    if (!p || !msg || typeof msg.type !== "string") return;
 
     if (msg.type === "set_name") {
       p.name = String(msg.name || "Driver")
@@ -139,20 +174,22 @@ wss.on("connection", ws => {
     if (msg.type === "create_room") {
       leaveRoom(ws);
 
-      const type = msg.roomType === "private"
-        ? "private"
-        : "public";
+      const type =
+        msg.roomType === "private" ? "private" : "public";
 
       const id = crypto.randomBytes(4)
-        .toString("hex").toUpperCase();
+        .toString("hex")
+        .toUpperCase();
 
       const room = {
         id,
         name: String(msg.name || "OVER CITY ROOM")
+          .replace(/[<>]/g, "")
           .slice(0, 30),
         type,
         maxPlayers: 8,
-        players: new Map()
+        players: new Map(),
+        cleanupTimer: null
       };
 
       rooms.set(id, room);
@@ -170,9 +207,7 @@ wss.on("connection", ws => {
     if (msg.type === "join_room") {
       leaveRoom(ws);
 
-      const id = String(msg.roomId || "")
-        .toUpperCase();
-
+      const id = String(msg.roomId || "").toUpperCase();
       const room = rooms.get(id);
 
       if (!room) {
@@ -189,8 +224,11 @@ wss.on("connection", ws => {
       const room = rooms.get(p.room);
       if (!room) return;
 
-      const text = String(msg.text || "").trim();
-      if (!text || text.length > 200) return;
+      const text = String(msg.text || "")
+        .trim()
+        .slice(0, 200);
+
+      if (!text) return;
 
       broadcast(room, {
         type: "chat",
@@ -198,6 +236,7 @@ wss.on("connection", ws => {
         name: p.name,
         text
       });
+
       return;
     }
 
@@ -212,17 +251,29 @@ wss.on("connection", ws => {
 
       if (![x, y, z, rotation].every(Number.isFinite)) return;
 
+      if (
+        Math.abs(x) > 250 ||
+        Math.abs(z) > 250 ||
+        Math.abs(y) > 20
+      ) return;
+
       broadcast(room, {
         type: "player_move",
         playerId: p.id,
-        x, y, z, rotation
+        x,
+        y,
+        z,
+        rotation
       }, ws);
+
       return;
     }
 
     if (msg.type === "leave_room") {
       leaveRoom(ws);
-      send(ws, { type: "left_room" });
+      return send(ws, {
+        type: "left_room"
+      });
     }
   });
 
@@ -230,8 +281,31 @@ wss.on("connection", ws => {
     leaveRoom(ws);
     clients.delete(ws);
   });
+
+  ws.on("error", () => {});
+});
+
+const heartbeat = setInterval(() => {
+  for (const [ws, player] of clients) {
+    if (player.isAlive === false) {
+      ws.terminate();
+      continue;
+    }
+
+    player.isAlive = false;
+
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.ping();
+    }
+  }
+}, HEARTBEAT_INTERVAL_MS);
+
+server.on("close", () => {
+  clearInterval(heartbeat);
 });
 
 server.listen(PORT, "0.0.0.0", () => {
-  console.log("OVER CITY server running on port " + PORT);
+  console.log(
+    "OVER CITY server running on port " + PORT
+  );
 });
